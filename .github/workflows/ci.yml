@@ -88,7 +88,9 @@ jobs:
         working-directory: ai-service
         run: |
           python -m pip install --upgrade pip
-          pip install pydantic python-dotenv pytest langgraph
+          # Full service deps: the tests import the orchestrator, which needs
+          # faiss, numpy, google-genai and groq, not just pydantic/langgraph.
+          pip install -r requirements.txt pytest
 
       - name: Test Pydantic models import and schema validation
         working-directory: ai-service
