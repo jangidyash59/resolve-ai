@@ -124,3 +124,4 @@ class FinalResolution(BaseModel):
     requires_escalation: bool
     escalation_reason: str = ""
     rewrite_count: int = Field(default=0, description="Number of compliance rewrites performed")
+    top_similarity: float = Field(default=0.0, description="Top FAISS similarity score from retrieval")

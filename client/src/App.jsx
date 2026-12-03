@@ -54,7 +54,7 @@ function App() {
             <p>
               <strong>ResolveAI</strong> — MERN + FastAPI Microservices Architecture
               <span style={{ margin: '0 12px', opacity: 0.3 }}>•</span>
-              4-Agent RAG Pipeline with FAISS Vector Search
+              5-Agent RAG Pipeline with FAISS Vector Search
             </p>
           </div>
         </footer>

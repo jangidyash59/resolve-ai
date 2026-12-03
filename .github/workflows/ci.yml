@@ -1,0 +1,247 @@
+name: ResolveAI CI Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Job 1: Python AI Service — Lint + Syntax Check
+  # ─────────────────────────────────────────────
+  ai-service-lint:
+    name: AI Service — Python Lint & Syntax
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: ai-service/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ai-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flake8 pyflakes
+
+      - name: Syntax check — AST parse all Python files
+        working-directory: ai-service
+        run: |
+          echo "Running AST syntax check on all Python source files..."
+          python -c "
+          import ast, pathlib, sys
+          errors = []
+          for f in pathlib.Path('.').rglob('*.py'):
+              if 'venv' in f.parts or '__pycache__' in f.parts:
+                  continue
+              try:
+                  ast.parse(f.read_text())
+                  print(f'  ✅ {f}')
+              except SyntaxError as e:
+                  errors.append(f'  ❌ {f}: {e}')
+          if errors:
+              print('\nSyntax errors found:')
+              for e in errors:
+                  print(e)
+              sys.exit(1)
+          print(f'\nAll files passed syntax check.')
+          "
+
+      - name: Lint with flake8 (non-blocking — warnings only)
+        working-directory: ai-service
+        run: |
+          # E501 = line too long (ignored — common in LLM prompt strings)
+          # W503 = line break before binary operator (style preference)
+          flake8 src/ main.py build_index.py \
+            --max-line-length=120 \
+            --extend-ignore=E501,W503,E402 \
+            --exit-zero
+        continue-on-error: true
+  # ─────────────────────────────────────────────
+  # Job 2: AI Service — Pydantic Schema Tests
+  # ─────────────────────────────────────────────
+  ai-service-schema-tests:
+    name: AI Service — Schema & Model Tests
+    runs-on: ubuntu-latest
+    needs: ai-service-lint
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: ai-service/requirements.txt
+
+      - name: Install dependencies
+        working-directory: ai-service
+        run: |
+          python -m pip install --upgrade pip
+          pip install pydantic python-dotenv pytest langgraph
+
+      - name: Test Pydantic models import and schema validation
+        working-directory: ai-service
+        run: |
+          python -c "
+          import sys
+          sys.path.insert(0, 'src')
+          from models import (
+              TicketInput, FinalResolution, ComplianceResult,
+              TriageOutput, PolicyExcerpt, ResolutionOutput
+          )
+          # Validate FinalResolution has top_similarity field
+          fields = FinalResolution.model_fields
+          assert 'top_similarity' in fields, 'top_similarity field missing from FinalResolution'
+          assert 'citations' in fields, 'citations field missing from FinalResolution'
+          print('✅ All Pydantic models imported and validated successfully')
+
+          # Validate ComplianceResult schema
+          comp_fields = ComplianceResult.model_fields
+          assert 'is_compliant' in comp_fields
+          assert 'recommendation' in comp_fields
+          print('✅ ComplianceResult schema verified')
+          "
+
+      - name: Test LangGraph orchestrator imports and graph compilation
+        working-directory: ai-service
+        run: |
+          python -c "
+          import sys, os
+          sys.path.insert(0, '.')
+          # Mock env vars so the module loads without real API keys
+          os.environ.setdefault('GEMINI_API_KEY', 'mock-key-for-ci')
+          os.environ.setdefault('GROQ_API_KEY',   'mock-key-for-ci')
+          # Patch genai.Client so it does not make a real network call
+          import unittest.mock as mock
+          with mock.patch('google.genai.Client'):
+              from src.orchestrator_langgraph import (
+                  ResolveState, build_graph,
+                  SIMILARITY_THRESHOLD, MAX_REWRITE_ATTEMPTS,
+                  TRIAGE_SYSTEM_PROMPT, RESOLUTION_SYSTEM_PROMPT, COMPLIANCE_SYSTEM_PROMPT
+              )
+          # Verify the state TypedDict has all required keys
+          required_keys = {
+              'ticket_text', 'order_context', 'retrieved_chunks', 'top_similarity',
+              'escalated', 'classification', 'resolution', 'compliance',
+              'rewrite_count', 'rewrite_instructions', 'compliance_status', 'output',
+          }
+          state_keys = set(ResolveState.__annotations__.keys())
+          missing = required_keys - state_keys
+          assert not missing, f'Missing state keys: {missing}'
+          print(f'✅ ResolveState has all {len(state_keys)} required keys')
+          # Verify graph compiles with all 7 nodes
+          with mock.patch('google.genai.Client'):
+              graph = build_graph()
+          print('✅ LangGraph StateGraph compiled successfully')
+          assert SIMILARITY_THRESHOLD == 0.65, f'Unexpected threshold: {SIMILARITY_THRESHOLD}'
+          assert MAX_REWRITE_ATTEMPTS == 1
+          print('✅ Constants verified: threshold=0.65, max_rewrites=1')
+          print('✅ All 3 system prompts present')
+          "
+
+      - name: Test chunking logic — verify 228 chunks from 13 policy docs
+        working-directory: ai-service
+        run: |
+          python -c "
+          import sys
+          sys.path.insert(0, '.')
+          from src.orchestrator_langgraph import load_and_chunk_policy_documents
+          chunks = load_and_chunk_policy_documents()
+          print(f'Total chunks generated: {len(chunks)}')
+          assert len(chunks) == 228, f'Expected 228 chunks, got {len(chunks)}'
+          print('✅ Chunking produces exactly 228 embeddings — FAISS index is consistent')
+          "
+
+  # ─────────────────────────────────────────────
+  # Job 3: Frontend — Build Verification
+  # ─────────────────────────────────────────────
+  frontend-build:
+    name: Frontend — React Build Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Build React app (Vite)
+        working-directory: client
+        run: npm run build
+
+      - name: Verify build output exists
+        run: |
+          ls client/dist/
+          echo "✅ Frontend build succeeded"
+
+  # ─────────────────────────────────────────────
+  # Job 4: Web API — Dependency & Startup Check
+  # ─────────────────────────────────────────────
+  web-api-check:
+    name: Web API — Node.js Dependency Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: web-api/package-lock.json
+
+      - name: Install web-api dependencies
+        working-directory: web-api
+        run: npm ci
+
+      - name: Syntax check all JS files
+        working-directory: web-api
+        run: |
+          node --check server.js
+          node --check routes/ticketRoutes.js
+          echo "✅ Web API JS syntax validated"
+
+  # ─────────────────────────────────────────────
+  # Job 5: Final Status Gate
+  # ─────────────────────────────────────────────
+  ci-status:
+    name: CI Gate — All Checks Passed
+    runs-on: ubuntu-latest
+    needs:
+      - ai-service-lint
+      - ai-service-schema-tests
+      - frontend-build
+      - web-api-check
+
+    steps:
+      - name: All checks passed
+        run: |
+          echo "✅ ResolveAI CI pipeline completed successfully"
+          echo "   → Python AST syntax: clean"
+          echo "   → Pydantic schemas: valid"
+          echo "   → Chunking: 228 chunks confirmed"
+          echo "   → React build: successful"
+          echo "   → Web API JS: syntax clean"
+

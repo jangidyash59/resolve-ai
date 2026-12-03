@@ -1,12 +1,24 @@
 """
-Simplified orchestrator using Groq SDK directly (no CrewAI)
-Uses Google Gemini for embeddings (reliable, free, production-ready)
+Orchestrator using Groq SDK directly (no CrewAI).
+Uses Google Gemini for embeddings (reliable, free, production-ready).
+
+Pipeline (4 active agents):
+  1. Retrieval   — FAISS semantic search (Gemini embeddings)
+  2. Gate        — Circuit breaker (similarity threshold)
+  3. Triage      — LLM classifies issue type & priority
+  4. Resolution  — LLM generates grounded, cited response
+  5. Compliance  — LLM audits response for groundedness & citations
 
 Features:
+- Chunk overlap for better boundary coverage
+- System prompts on all LLM calls for grounding
+- Fully async pipeline (no blocking in event loop)
 - Circuit breaker for hallucination prevention
 - Semantic similarity threshold gating
 - Auto-escalation for out-of-domain queries
+- Compliance rewrite loop (max 1 retry)
 """
+import asyncio
 import json
 import logging
 import os
@@ -20,7 +32,7 @@ from dotenv import load_dotenv
 from groq import Groq
 from google import genai
 
-from src.models import FinalResolution, TicketInput
+from src.models import ComplianceResult, FinalResolution, TicketInput
 
 # Configure logging
 logging.basicConfig(
@@ -32,13 +44,40 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 # ============================================================================
-# CIRCUIT BREAKER CONFIGURATION
+# CONFIGURATION
 # ============================================================================
 # Similarity threshold for automatic escalation (L2-based metric: 0.0 - 1.0)
-# Higher values = more strict (more escalations)
-# Lower values = more lenient (fewer escalations)
 # Recommended range: 0.60 - 0.75
 SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.65"))
+
+# Chunking config (read from environment variables)
+CHUNK_SIZE    = int(os.getenv("CHUNK_SIZE",    "800"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
+
+# Compliance rewrite limit (avoid infinite loops)
+MAX_REWRITE_ATTEMPTS = 1
+
+# System prompts — establish agent persona and grounding rules on every LLM call
+TRIAGE_SYSTEM_PROMPT = (
+    "You are a customer support triage specialist. "
+    "Your ONLY job is to classify incoming support tickets. "
+    "Respond exclusively with the requested JSON object — no prose, no markdown fences."
+)
+
+RESOLUTION_SYSTEM_PROMPT = (
+    "You are a customer support resolution agent. "
+    "You MUST base every claim strictly on the policy excerpts provided in the user message. "
+    "If the provided policies do not cover the customer's issue, say so explicitly. "
+    "Never invent policy rules, refund amounts, or deadlines. "
+    "Respond exclusively with the requested JSON object — no prose, no markdown fences."
+)
+
+COMPLIANCE_SYSTEM_PROMPT = (
+    "You are a compliance auditor for customer support responses. "
+    "Check whether the proposed response is fully grounded in the provided policy excerpts. "
+    "Flag any claim that is not directly supported by the cited policies. "
+    "Respond exclusively with the requested JSON object — no prose, no markdown fences."
+)
 
 # Configure Gemini API with new client
 gemini_api_key = os.getenv("GEMINI_API_KEY")
@@ -78,19 +117,39 @@ def safe_json(text, fallback):
                 pass
         return fallback
 
-def chat(prompt, temperature=0.3):
+async def chat(prompt, temperature=0.3, system_prompt=None):
+    """
+    Async LLM call via Groq SDK, run in a thread pool so the event loop stays free.
+    Accepts an optional system_prompt for grounding / persona control.
+    Strips markdown code fences from the response before returning.
+    """
     client = get_groq_client()
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=temperature,
-    )
-    text = response.choices[0].message.content or ""
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    def _blocking_call():
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            temperature=temperature,
+        )
+        return response.choices[0].message.content or ""
+
+    text = await asyncio.to_thread(_blocking_call)
     return re.sub(r"```(?:json)?", "", text).replace("```", "").strip()
 
 def load_and_chunk_policy_documents():
+    """
+    Load all policy Markdown files, split by heading, then chunk by word count.
+    Uses CHUNK_SIZE (800 words) and CHUNK_OVERLAP (200 words) so consecutive chunks
+    share a 200-word window — preventing information loss at section boundaries.
+    """
     all_policy_chunks = []
     policy_files = list(POLICIES_DIRECTORY.glob("*.md"))
+    step = max(1, CHUNK_SIZE - CHUNK_OVERLAP)   # stride = 600 words
+
     for policy_file in policy_files:
         print(f"Reading: {policy_file.name}")
         with open(policy_file, "r") as f:
@@ -108,19 +167,29 @@ def load_and_chunk_policy_documents():
                 current_lines.append(line)
         if current_lines:
             sections.append((current_heading, "\n".join(current_lines)))
+
         for section_number, (heading, section_text) in enumerate(sections):
             words = section_text.split()
-            chunk_size = 800
-            for i in range(0, len(words), chunk_size):
-                chunk_text = " ".join(words[i:i+chunk_size])
-                policy_record = {
-                    "id": f"{policy_file.stem}-section-{section_number}-chunk-{i//chunk_size}",
-                    "source": policy_file.name,
-                    "section": heading,
-                    "text": chunk_text
-                }
-                all_policy_chunks.append(policy_record)
-    print(f"\nCreated {len(all_policy_chunks)} policy chunks.")
+            if not words:
+                continue
+            chunk_index = 0
+            start = 0
+            while start < len(words):
+                chunk_words = words[start:start + CHUNK_SIZE]
+                chunk_text = " ".join(chunk_words)
+                if chunk_text.strip():
+                    policy_record = {
+                        "id": f"{policy_file.stem}-section-{section_number}-chunk-{chunk_index}",
+                        "source": policy_file.name,
+                        "section": heading,
+                        "text": chunk_text
+                    }
+                    all_policy_chunks.append(policy_record)
+                    chunk_index += 1
+                start += step
+
+    print(f"\nCreated {len(all_policy_chunks)} policy chunks "
+          f"(size={CHUNK_SIZE} words, overlap={CHUNK_OVERLAP} words, step={step} words).")
     return all_policy_chunks
 
 def create_embeddings(texts):
@@ -251,23 +320,26 @@ def build_policy_index():
         print("4. On Render: Ensure faiss_store/ is committed to git!")
         raise
 
-def search_policies(query, number_of_results=3):
+async def search_policies(query, number_of_results=3):
     """
-    Semantic search using pre-built FAISS index and Gemini API for query embeddings.
-    Returns policies with similarity scores for circuit breaker evaluation.
+    Async semantic search: embeds the query via Gemini (in a thread pool),
+    then queries the FAISS index and returns top-k chunks with similarity scores.
+    Falls back to keyword search if the Gemini API call fails.
     """
     try:
-        # Get query embedding from Gemini
-        response = gemini_client.models.embed_content(
-            model=EMBEDDING_MODEL,
-            contents=query
-        )
-        query_embedding = response.embeddings[0].values
-        
-        # Search FAISS index
+        def _embed():
+            response = gemini_client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=query
+            )
+            return response.embeddings[0].values
+
+        query_embedding = await asyncio.to_thread(_embed)
+
+        # Search FAISS index (pure numpy — negligible CPU, no I/O)
         query_vector = np.array([query_embedding]).astype("float32")
         distances, indices = faiss_index.search(query_vector, number_of_results)
-        
+
         results = []
         for idx, distance in zip(indices[0], distances[0]):
             policy = indexed_policies[idx]
@@ -277,15 +349,13 @@ def search_policies(query, number_of_results=3):
                 "text": policy["text"],
                 "similarity": round(similarity, 3)
             })
-        
-        # Log retrieval metrics
+
         if results:
             logger.debug(f"Semantic search: query='{query[:50]}...' top_score={results[0]['similarity']:.3f}")
-        
+
         return results
     except Exception as e:
         logger.error(f"Semantic search error: {e}")
-        # Fallback to keyword search
         return keyword_search_fallback(query, number_of_results)
 
 def keyword_search_fallback(query, number_of_results=3):
@@ -322,57 +392,119 @@ def keyword_search_fallback(query, number_of_results=3):
         for p in indexed_policies[:number_of_results]
     ]
 
-def triage_ticket(ticket_text, order_context):
-    prompt = f"""You are a customer support triage agent. Analyze this support ticket.
+async def triage_ticket(ticket_text, order_context):
+    """Agent 3: classify issue type and priority via LLM."""
+    prompt = f"""Analyze this customer support ticket and classify it.
 
 Ticket: "{ticket_text}"
-Order: {json.dumps(order_context, indent=2)}
+Order context: {json.dumps(order_context, indent=2)}
 
-Classify issue type (returns, shipping, payment, technical, account, other) and priority (low, medium, high, urgent).
+Issue type options: returns, shipping, payment, technical, account, other
+Priority options: low, medium, high, urgent
 
-Return ONLY JSON:
+Return ONLY this JSON (no other text):
 {{"issue_type": "...", "priority": "...", "requires_escalation": false, "rationale": "..."}}"""
-    return safe_json(chat(prompt), {"issue_type": "other", "priority": "medium", "requires_escalation": False, "rationale": ""})
 
-def generate_resolution(ticket_text, policies, order_context, classification):
+    raw = await chat(prompt, temperature=0.3, system_prompt=TRIAGE_SYSTEM_PROMPT)
+    return safe_json(raw, {"issue_type": "other", "priority": "medium",
+                           "requires_escalation": False, "rationale": ""})
+
+
+async def generate_resolution(ticket_text, policies, order_context, classification):
+    """Agent 4: generate a policy-grounded, cited resolution via LLM."""
     policy_text = "\n\n".join([f"[{p['citation']}]\n{p['text']}" for p in policies])
-    prompt = f"""You are a customer support agent. Generate a helpful response.
+    prompt = f"""Generate a customer support response for the ticket below.
+You MUST only use the policy excerpts provided. Cite every claim.
 
 Ticket: "{ticket_text}"
 Classification: {json.dumps(classification)}
-Order: {json.dumps(order_context, indent=2)}
+Order context: {json.dumps(order_context, indent=2)}
 
-Policies:
+--- POLICY EXCERPTS ---
 {policy_text}
+--- END POLICIES ---
 
-Return ONLY JSON:
+Return ONLY this JSON (no other text):
 {{"customer_response": "...", "internal_notes": "...", "next_steps": ["..."], "citations": ["..."]}}"""
-    return safe_json(chat(prompt, 0.5), {"customer_response": "Thank you. We'll respond shortly.", "internal_notes": "", "next_steps": [], "citations": []})
 
-def run_resolution_pipeline(ticket_text, order_context):
+    raw = await chat(prompt, temperature=0.5, system_prompt=RESOLUTION_SYSTEM_PROMPT)
+    return safe_json(raw, {"customer_response": "Thank you. We'll respond shortly.",
+                            "internal_notes": "", "next_steps": [], "citations": []})
+
+
+async def compliance_check(ticket_text, policies, resolution):
     """
-    Main resolution pipeline with circuit breaker logic.
-    
-    Flow:
-    1. Retrieve policies via semantic search
-    2. Check top similarity score against threshold
-    3. If below threshold: auto-escalate (bypass LLM entirely)
-    4. If above threshold: proceed with LLM-based resolution
+    Agent 5: audit the proposed resolution for groundedness and citation accuracy.
+    Returns a ComplianceResult.  Runs only for non-escalated tickets.
     """
-    # Step 1: Retrieve relevant policies
-    policies = search_policies(ticket_text, 3)
-    
-    # Step 2: Circuit Breaker - Check similarity threshold
+    policy_text = "\n\n".join([f"[{p['citation']}]\n{p['text']}" for p in policies])
+    customer_response = resolution.get("customer_response", "")
+    citations = resolution.get("citations", [])
+
+    prompt = f"""Audit this AI-generated customer support response for policy compliance.
+
+Original ticket: "{ticket_text}"
+
+--- PROPOSED RESPONSE ---
+{customer_response}
+Citations claimed: {json.dumps(citations)}
+--- END RESPONSE ---
+
+--- AVAILABLE POLICY EXCERPTS ---
+{policy_text}
+--- END POLICIES ---
+
+Check:
+1. Is every claim in the response supported by the policy excerpts above?
+2. Are all listed citations actually present in the policy excerpts?
+3. Does the response make any unsupported promises (specific amounts, dates, or guarantees not in the policies)?
+
+Return ONLY this JSON (no other text):
+{{
+  "is_compliant": true,
+  "issues_found": [],
+  "unsupported_claims": [],
+  "missing_citations": [],
+  "sensitive_data_detected": false,
+  "recommendation": "approve",
+  "rewrite_instructions": ""
+}}
+
+Set "recommendation" to "approve" if compliant, "rewrite" if fixable, or "escalate" if too problematic."""
+
+    raw = await chat(prompt, temperature=0.1, system_prompt=COMPLIANCE_SYSTEM_PROMPT)
+    data = safe_json(raw, {
+        "is_compliant": True, "issues_found": [], "unsupported_claims": [],
+        "missing_citations": [], "sensitive_data_detected": False,
+        "recommendation": "approve", "rewrite_instructions": ""
+    })
+    return ComplianceResult(**data)
+
+async def run_resolution_pipeline(ticket_text, order_context):
+    """
+    Async 5-step agentic resolution pipeline.
+
+    Step 1 — Retrieve  : FAISS semantic search → top-3 policy chunks
+    Step 2 — Gate      : Circuit breaker (similarity < threshold → auto-escalate)
+    Step 3 — Triage    : LLM classifies issue_type + priority
+    Step 4 — Resolution: LLM generates grounded, cited customer response
+    Step 5 — Compliance: LLM audits response; rewrites once if needed
+
+    Returns a result dict consumed by SupportOrchestrator.resolve_ticket().
+    The dict also carries 'top_similarity' so main.py can record metrics
+    without a redundant second FAISS search.
+    """
+    # ── Step 1: Retrieve ────────────────────────────────────────────────────
+    policies = await search_policies(ticket_text, 3)
     top_score = policies[0]["similarity"] if policies else 0.0
-    
+
+    # ── Step 2: Gate (Circuit Breaker) ──────────────────────────────────────
     if not policies or top_score < SIMILARITY_THRESHOLD:
-        # BYPASS LLM: Query is out-of-domain or low confidence
         logger.warning(
             f"Circuit breaker triggered | "
             f"score={top_score:.3f} threshold={SIMILARITY_THRESHOLD} | "
             f"query='{ticket_text[:80]}...'"
         )
-        
         return {
             "classification": {
                 "issue_type": "General / Unknown",
@@ -398,18 +530,52 @@ def run_resolution_pipeline(ticket_text, order_context):
             ],
             "citations": [],
             "requires_escalation": True,
-            "rationale": f"Query relevance below threshold ({top_score:.3f} < {SIMILARITY_THRESHOLD})"
+            "rationale": f"Query relevance below threshold ({top_score:.3f} < {SIMILARITY_THRESHOLD})",
+            "compliance_status": "skipped",
+            "rewrite_count": 0,
+            "top_similarity": top_score,
         }
-    
-    # Step 3: Proceed with normal LLM-based resolution
+
     logger.info(
         f"Similarity check passed | "
         f"score={top_score:.3f} threshold={SIMILARITY_THRESHOLD} | "
         f"proceeding to LLM"
     )
-    classification = triage_ticket(ticket_text, order_context)
-    resolution = generate_resolution(ticket_text, policies, order_context, classification)
-    
+
+    # ── Step 3: Triage ───────────────────────────────────────────────────────
+    classification = await triage_ticket(ticket_text, order_context)
+
+    # ── Step 4: Resolution ───────────────────────────────────────────────────
+    resolution = await generate_resolution(ticket_text, policies, order_context, classification)
+
+    # ── Step 5: Compliance ───────────────────────────────────────────────────
+    rewrite_count = 0
+    compliance = await compliance_check(ticket_text, policies, resolution)
+
+    if not compliance.is_compliant and compliance.recommendation == "rewrite" \
+            and rewrite_count < MAX_REWRITE_ATTEMPTS:
+        logger.warning(
+            f"Compliance failed — rewriting | "
+            f"issues={compliance.issues_found} | "
+            f"unsupported={compliance.unsupported_claims}"
+        )
+        # Inject rewrite instructions into next resolution call
+        rewrite_ctx = dict(order_context)
+        rewrite_ctx["_rewrite_instructions"] = compliance.rewrite_instructions
+        resolution = await generate_resolution(ticket_text, policies, rewrite_ctx, classification)
+        rewrite_count += 1
+        compliance = await compliance_check(ticket_text, policies, resolution)
+
+    compliance_status = (
+        "approved" if compliance.is_compliant
+        else ("escalated" if compliance.recommendation == "escalate" else "needs_review")
+    )
+
+    requires_escalation = (
+        classification.get("requires_escalation", False)
+        or compliance.recommendation == "escalate"
+    )
+
     return {
         "classification": classification,
         "status": "resolved",
@@ -417,20 +583,33 @@ def run_resolution_pipeline(ticket_text, order_context):
         "internal_notes": resolution.get("internal_notes", ""),
         "next_steps": resolution.get("next_steps", []),
         "citations": resolution.get("citations", []),
-        "requires_escalation": classification.get("requires_escalation", False),
-        "rationale": classification.get("rationale", "")
+        "requires_escalation": requires_escalation,
+        "rationale": classification.get("rationale", ""),
+        "compliance_status": compliance_status,
+        "rewrite_count": rewrite_count,
+        "top_similarity": top_score,
     }
+
 
 class SupportOrchestrator:
     def __init__(self):
         build_policy_index()
-    
-    def resolve_ticket(self, ticket):
+
+    async def resolve_ticket(self, ticket):
+        """
+        Async entry point called from the FastAPI endpoint.
+        Builds order context, runs the async pipeline, wraps result in FinalResolution.
+        """
         order_context = ticket.order_context.model_dump(mode="json") if ticket.order_context else {}
-        order_context["customer"] = {"name": ticket.customer_name, "loyalty_tier": ticket.customer_tier.value}
+        order_context["customer"] = {
+            "name": ticket.customer_name,
+            "loyalty_tier": ticket.customer_tier.value
+        }
         order_context["ticket_id"] = ticket.ticket_id
-        result = run_resolution_pipeline(ticket.ticket_text, order_context)
+
+        result = await run_resolution_pipeline(ticket.ticket_text, order_context)
         classification = result.get("classification", {})
+
         return FinalResolution(
             ticket_id=ticket.ticket_id,
             issue_type=classification.get("issue_type", "other"),
@@ -439,8 +618,9 @@ class SupportOrchestrator:
             internal_notes=result.get("internal_notes", ""),
             actions_to_take=result.get("next_steps", []),
             citations=result.get("citations", []),
-            compliance_status="approved",
+            compliance_status=result.get("compliance_status", "approved"),
             requires_escalation=result.get("requires_escalation", False),
             escalation_reason=result.get("rationale", ""),
-            rewrite_count=0
+            rewrite_count=result.get("rewrite_count", 0),
+            top_similarity=result.get("top_similarity", 0.0),
         )

@@ -1,7 +1,7 @@
 """
 FastAPI AI Microservice for ResolveAI
-Handles customer support ticket resolution using CrewAI agents and FAISS RAG
-Powered by Grok API (xAI) - Free and Fast!
+Fully async 5-agent RAG pipeline: Retrieve → Gate → Triage → Resolve → Compliance
+Powered by Groq API (fast LPU inference) + Google Gemini embeddings
 """
 
 from fastapi import FastAPI, HTTPException, status
@@ -17,7 +17,7 @@ import logging
 sys.path.insert(0, str(Path(__file__).parent))
 
 from src.models import TicketInput, OrderContext, OrderItem, CustomerTier
-from src.orchestrator_simple import SupportOrchestrator
+from src.orchestrator_langgraph import SupportOrchestrator
 from src.monitoring import CircuitBreakerMetrics
 
 # Configure logging
@@ -175,13 +175,12 @@ async def health_check():
 @app.post("/api/resolve-ticket", response_model=TicketResponse)
 async def resolve_ticket(ticket_request: TicketRequest):
     """
-    Resolve a customer support ticket using AI agents
-    
-    Process:
-    1. Triage: Classify issue and check escalation
-    2. Retrieval: Query FAISS vector database for relevant policies
-    3. Resolution: Draft response with citations
-    4. Compliance: Audit response for accuracy and safety
+    Resolve a customer support ticket through the 5-agent async pipeline:
+      1. Retrieve  — FAISS semantic search with Gemini embeddings
+      2. Gate      — circuit breaker (similarity threshold)
+      3. Triage    — LLM classifies issue type & priority
+      4. Resolution— LLM generates grounded, cited response
+      5. Compliance— LLM audits response; rewrites once if non-compliant
     """
     if not orchestrator:
         raise HTTPException(
@@ -238,17 +237,16 @@ async def resolve_ticket(ticket_request: TicketRequest):
             order_context=order_ctx
         )
         
-        # Process ticket through AI pipeline
+        # Process ticket through async AI pipeline
         logger.info(f"Processing ticket {ticket_request.ticket_id}")
-        result = orchestrator.resolve_ticket(ticket_input)
+        result = await orchestrator.resolve_ticket(ticket_input)
         
         processing_time_ms = (time.time() - start_time) * 1000
         logger.info(f"✓ Ticket {ticket_request.ticket_id} resolved in {processing_time_ms:.0f}ms")
         
-        # Record metrics (retrieve top similarity from search)
-        from src.orchestrator_simple import search_policies, SIMILARITY_THRESHOLD
-        policies = search_policies(ticket_request.ticket_text, 1)
-        top_similarity = policies[0]["similarity"] if policies else 0.0
+        # top_similarity comes from the pipeline result — no second FAISS call needed
+        from src.orchestrator_langgraph import SIMILARITY_THRESHOLD
+        top_similarity = result.top_similarity
         
         if metrics_tracker:
             metrics_tracker.record_ticket(
@@ -258,7 +256,7 @@ async def resolve_ticket(ticket_request: TicketRequest):
                 threshold=SIMILARITY_THRESHOLD,
                 action="escalated" if result.requires_escalation else "resolved",
                 latency_ms=processing_time_ms,
-                token_usage=None  # Can be tracked if LLM client exposes token count
+                token_usage=None
             )
         
         # Convert to API response
@@ -296,8 +294,8 @@ async def search_policies_endpoint(query: str, k: int = 3):
         )
     
     try:
-        from src.orchestrator_simple import search_policies
-        results = search_policies(query, k)
+        from src.orchestrator_langgraph import search_policies
+        results = await search_policies(query, k)
         return {"query": query, "results": results}
     except Exception as e:
         raise HTTPException(

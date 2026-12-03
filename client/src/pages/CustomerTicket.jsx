@@ -90,7 +90,7 @@ function CustomerTicket() {
           Our AI agents will analyze your issue, search relevant policies, and provide an instant resolution.
         </p>
         <div className="hero-tags">
-          <span className="badge badge-primary">4 AI Agents</span>
+          <span className="badge badge-primary">5 AI Agents</span>
           <span className="badge badge-info">FAISS Vector DB</span>
           <span className="badge badge-success">Zero Hallucinations</span>
           <span className="badge badge-warning">100% Citations</span>

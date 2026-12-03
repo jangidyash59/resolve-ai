@@ -1,15 +1,20 @@
 """
-Build script — Initialize the vector store from policy documents.
-Run this before using the application or evaluating.
+Build script — Initialize the FAISS vector store from policy documents.
+Run this once before first use, or whenever policy documents change.
+Uses the LangGraph orchestrator (orchestrator_langgraph.py).
 """
 
+import asyncio
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config.settings import settings
-from src.orchestrator_simple import build_policy_index, search_policies
+from dotenv import load_dotenv
+load_dotenv()
+
+from src.orchestrator_langgraph import build_policy_index, search_policies
 
 
 def build():
@@ -19,22 +24,20 @@ def build():
     print("=" * 60)
     print()
 
-    # Validate
-    settings.validate()
+    if not os.getenv("GROQ_API_KEY"):
+        raise ValueError("GROQ_API_KEY is not set. Add it to your .env file.")
+    if not os.getenv("GEMINI_API_KEY"):
+        raise ValueError("GEMINI_API_KEY is not set. Add it to your .env file.")
 
     build_policy_index()
 
-    # Quick test
+    # Quick validation search
     print("\nQuick search test: 'return policy for damaged items'")
-    results = search_policies("return policy for damaged items", number_of_results=3)
-    for i, policy in enumerate(results, 1):
-        print(
-            f"  {i}. [{policy['citation']}] "
-            f"— score: {policy['similarity']:.3f}"
-        )
+    results = asyncio.run(search_policies("return policy for damaged items", 3))
+    for i, r in enumerate(results, 1):
+        print(f"  {i}. [{r['citation']}] — score: {r['similarity']:.3f}")
 
-    print("\nVector store built successfully!")
-    print(f"   Location: {settings.VECTOR_STORE_PATH}")
+    print("\n✓ Vector store built successfully!")
 
 
 if __name__ == "__main__":

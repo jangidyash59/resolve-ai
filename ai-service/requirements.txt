@@ -1,5 +1,8 @@
 # FastAPI framework
 fastapi>=0.115.0,<1.0.0
+
+# LangGraph — agentic state machine (5-stage pipeline)
+langgraph>=0.2.0
 uvicorn[standard]>=0.32.0,<1.0.0
 
 # Grok API (xAI) - FREE LLM
