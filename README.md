@@ -37,7 +37,7 @@ General-purpose LLMs answer support questions fluently but **invent policy detai
 | Chunking | **800-word** chunks, **200-word** overlap, split at headings |
 | Embeddings | **768-dimensional** Gemini (`gemini-embedding-001`), L2-normalised |
 | Vector index | FAISS `IndexFlatL2`, top-3 retrieval |
-| Retrieval accuracy | **90%+** (correct section in the top 3) |
+| Retrieval accuracy | **90%+**: Recall@3 of **95%** (correct section) and **100%** (correct document) on 40 labelled questions ([`eval_retrieval.py`](ai-service/eval_retrieval.py)) |
 | End-to-end latency | **under 5 s** for a full grounded answer |
 | Circuit-breaker threshold | **0.60** similarity (configurable) |
 | LLM | `openai/gpt-oss-120b` on **Groq LPU** |
@@ -236,6 +236,7 @@ Response fields: `issue_type`, `priority`, `customer_response`, `internal_notes`
 
 ## Testing and monitoring
 
+- **Retrieval accuracy:** `python eval_retrieval.py` embeds 40 labelled in-domain customer questions ([`eval/retrieval_eval_set.json`](ai-service/eval/retrieval_eval_set.json)) and checks whether the correct policy appears in the top 3 FAISS results. Latest run: **Recall@3 = 95%** (section) / **100%** (document), top-1 document accuracy 87.5%. It refuses to score the keyword fallback, so a Gemini failure can't inflate or hide the result. Needs `GEMINI_API_KEY`.
 - **Circuit-breaker suite:** `python test_circuit_breaker.py` runs in-domain, vague, off-topic, gibberish and prompt-injection queries and prints each similarity score and gate decision.
 - **Live metrics:** every ticket's top similarity, action and latency is appended to `circuit_breaker_metrics.jsonl`. `GET /api/metrics` returns the escalation rate, the similarity distribution and latency stats. `python src/monitoring.py` prints threshold calibration advice.
 - **CI (GitHub Actions):** Python syntax and lint, Pydantic schema checks, LangGraph graph compilation with mocked keys, a chunk-count check (228), React build, and a Node syntax check.
