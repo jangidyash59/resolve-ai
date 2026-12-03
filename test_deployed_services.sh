@@ -121,7 +121,5 @@ fi
 
 echo ""
 echo "=================================================="
-echo "For detailed troubleshooting, see:"
-echo "   DEPLOYMENT_FIX.md"
-echo "   FIXES_APPLIED.md"
+echo "For setup and configuration, see README.md"
 echo "=================================================="

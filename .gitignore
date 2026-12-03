@@ -35,3 +35,12 @@ Thumbs.db
 
 # ── Keep faiss_store (committed to Git) ───────
 # Pre-built FAISS index is intentionally tracked
+
+# ── Personal study notes (kept local, not published) ──
+ResolveAI_Interview_Study_Guide.md
+resolve_ai_interview_prep.md
+*_Interview_Prep*.md
+*_Interview_Prep*.pdf
+
+# ── Runtime logs ──────────────────────────────
+circuit_breaker_metrics.jsonl
