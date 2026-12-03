@@ -28,7 +28,7 @@ services:
       - key: MINIMUM_POLICY_SIMILARITY
         value: 0.25
       - key: SIMILARITY_THRESHOLD
-        value: 0.65
+        value: 0.60
       - key: DEBUG_MODE
         value: false
       - key: FRONTEND_URL

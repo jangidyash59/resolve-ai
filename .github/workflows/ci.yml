@@ -144,9 +144,9 @@ jobs:
           with mock.patch('google.genai.Client'):
               graph = build_graph()
           print('✅ LangGraph StateGraph compiled successfully')
-          assert SIMILARITY_THRESHOLD == 0.65, f'Unexpected threshold: {SIMILARITY_THRESHOLD}'
+          assert SIMILARITY_THRESHOLD == 0.60, f'Unexpected threshold: {SIMILARITY_THRESHOLD}'
           assert MAX_REWRITE_ATTEMPTS == 1
-          print('✅ Constants verified: threshold=0.65, max_rewrites=1')
+          print('✅ Constants verified: threshold=0.60, max_rewrites=1')
           print('✅ All 3 system prompts present')
           "
 

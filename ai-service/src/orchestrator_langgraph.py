@@ -42,6 +42,7 @@ import faiss
 import numpy as np
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types as genai_types
 from groq import Groq
 from langgraph.graph import END, START, StateGraph
 
@@ -61,7 +62,7 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.65"))
+SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.60"))
 CHUNK_SIZE    = int(os.getenv("CHUNK_SIZE",    "800"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
 MAX_REWRITE_ATTEMPTS = 1
@@ -96,6 +97,10 @@ gemini_client = genai.Client(api_key=gemini_api_key) if gemini_api_key else None
 _groq_client = None
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 EMBEDDING_MODEL = "gemini-embedding-001"
+# gemini-embedding-001 is Matryoshka-trained: 768 dims keeps nearly all quality
+# at 1/4 the size of the 3072 default. Truncated outputs are not unit-length,
+# so embed_text() L2-normalises them before they go into / query FAISS.
+EMBEDDING_DIM = 768
 
 PROJECT_DIRECTORY = Path(__file__).resolve().parent.parent
 POLICIES_DIRECTORY = PROJECT_DIRECTORY / "data" / "policies"
@@ -235,6 +240,18 @@ def load_and_chunk_policy_documents() -> list[dict]:
     return all_chunks
 
 
+def embed_text(text: str) -> list[float]:
+    """Embed one text with Gemini at EMBEDDING_DIM dims, L2-normalised."""
+    response = gemini_client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=text,
+        config=genai_types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
+    )
+    vec = np.asarray(response.embeddings[0].values, dtype="float32")
+    norm = float(np.linalg.norm(vec))
+    return (vec / norm).tolist() if norm > 0 else vec.tolist()
+
+
 def create_embeddings(texts):
     if not gemini_client:
         raise ValueError("GEMINI_API_KEY not set")
@@ -249,21 +266,25 @@ def create_embeddings(texts):
         if batch_start % 50 == 0 and batch_start > 0:
             print(f"  Embedded {batch_start}/{total} chunks...")
         for text in batch:
-            for attempt in range(3):
+            max_attempts = 5
+            for attempt in range(max_attempts):
                 try:
-                    response = gemini_client.models.embed_content(
-                        model=EMBEDDING_MODEL, contents=text
-                    )
-                    embeddings.append(response.embeddings[0].values)
+                    embeddings.append(embed_text(text))
                     break
                 except Exception as e:
-                    if attempt < 2:
-                        import time
+                    if attempt == max_attempts - 1:
+                        raise
+                    import time
+                    if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                        # Free tier is 100 embed calls/min: wait for the window
+                        # to reset (use the server's retryDelay when it sends one).
+                        m = re.search(r"retry in ([\d.]+)s", str(e))
+                        wait = (float(m.group(1)) if m else 30.0) + 2
+                        logger.warning(f"Embed rate-limited, waiting {wait:.0f}s")
+                    else:
                         wait = (attempt + 1) * 2
                         logger.warning(f"Embed attempt {attempt+1} failed, retry in {wait}s: {e}")
-                        time.sleep(wait)
-                    else:
-                        raise
+                    time.sleep(wait)
     print(f"  ✓ Completed {total}/{total} embeddings")
     return embeddings if is_list else embeddings[0]
 
@@ -279,10 +300,15 @@ def build_policy_index() -> None:
             faiss_index = faiss.read_index(str(FAISS_INDEX_PATH))
             saved = json.loads(FAISS_METADATA_PATH.read_text())
             indexed_policies = saved.get("policies", [])
-            print(f"✓ Loaded {len(indexed_policies)} vectors in {time.time()-t0:.2f}s")
-            return
         except Exception as e:
             raise RuntimeError(f"FAISS index loading failed: {e}")
+        if faiss_index.d != EMBEDDING_DIM:
+            raise RuntimeError(
+                f"FAISS index has {faiss_index.d}-dim vectors but queries are embedded at "
+                f"{EMBEDDING_DIM} dims. Delete {FAISS_DIRECTORY} and run build_index.py."
+            )
+        print(f"✓ Loaded {len(indexed_policies)} vectors ({faiss_index.d}-dim) in {time.time()-t0:.2f}s")
+        return
 
     logger.warning("Pre-built index not found — building from scratch (3-5 min).")
     FAISS_DIRECTORY.mkdir(parents=True, exist_ok=True)
@@ -300,6 +326,7 @@ def build_policy_index() -> None:
     FAISS_METADATA_PATH.write_text(json.dumps({
         "policies": indexed_policies,
         "embedding_model": EMBEDDING_MODEL,
+        "embedding_dim": dim,
         "created_at": datetime.now().isoformat(),
     }))
     print(f"✓ Built index: {len(indexed_policies)} vectors in {time.time()-t0:.2f}s")
@@ -334,13 +361,7 @@ async def search_policies(query: str, number_of_results: int = 3) -> list[dict]:
     Falls back to keyword search if the Gemini API call fails.
     """
     try:
-        def _embed():
-            resp = gemini_client.models.embed_content(
-                model=EMBEDDING_MODEL, contents=query
-            )
-            return resp.embeddings[0].values
-
-        query_embedding = await asyncio.to_thread(_embed)
+        query_embedding = await asyncio.to_thread(embed_text, query)
         qvec = np.array([query_embedding], dtype="float32")
         distances, indices = faiss_index.search(qvec, number_of_results)
 

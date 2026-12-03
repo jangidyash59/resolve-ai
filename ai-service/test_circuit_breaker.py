@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.orchestrator_langgraph import search_policies, SIMILARITY_THRESHOLD
+from src.orchestrator_langgraph import build_policy_index, search_policies, SIMILARITY_THRESHOLD
 
 
 def test_query(query: str, expected: str) -> None:
@@ -37,6 +37,7 @@ def test_query(query: str, expected: str) -> None:
 
 
 def main():
+    build_policy_index()  # load the saved FAISS index before searching
     print("\n" + "=" * 80)
     print("  ResolveAI — Circuit Breaker Test Suite (LangGraph)")
     print("=" * 80)
@@ -61,8 +62,8 @@ def main():
     print("  Test Complete")
     print("=" * 80)
     print("\nCalibration Guidance:")
-    print("  • Too many valid queries escalating → lower threshold (e.g. 0.60)")
-    print("  • Invalid queries passing through  → raise threshold (e.g. 0.70)")
+    print("  • Too many valid queries escalating → lower threshold (e.g. 0.55)")
+    print("  • Invalid queries passing through  → raise threshold (e.g. 0.65)")
 
 
 if __name__ == "__main__":

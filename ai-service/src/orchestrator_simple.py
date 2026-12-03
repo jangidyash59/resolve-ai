@@ -31,6 +31,7 @@ import numpy as np
 from dotenv import load_dotenv
 from groq import Groq
 from google import genai
+from google.genai import types as genai_types
 
 from src.models import ComplianceResult, FinalResolution, TicketInput
 
@@ -48,7 +49,7 @@ load_dotenv()
 # ============================================================================
 # Similarity threshold for automatic escalation (L2-based metric: 0.0 - 1.0)
 # Recommended range: 0.60 - 0.75
-SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.65"))
+SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.60"))
 
 # Chunking config (read from environment variables)
 CHUNK_SIZE    = int(os.getenv("CHUNK_SIZE",    "800"))
@@ -88,6 +89,19 @@ if gemini_api_key:
 groq_client = None
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 EMBEDDING_MODEL = "gemini-embedding-001"  # Gemini embedding model (768-dim)
+EMBEDDING_DIM = 768
+
+
+def embed_text(text):
+    """Embed one text with Gemini at EMBEDDING_DIM dims, L2-normalised."""
+    response = gemini_client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=text,
+        config=genai_types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
+    )
+    vec = np.asarray(response.embeddings[0].values, dtype="float32")
+    norm = float(np.linalg.norm(vec))
+    return (vec / norm).tolist() if norm > 0 else vec.tolist()
 
 PROJECT_DIRECTORY = Path(__file__).resolve().parent.parent
 POLICIES_DIRECTORY = PROJECT_DIRECTORY / "data" / "policies"
@@ -219,11 +233,7 @@ def create_embeddings(texts):
             max_retries = 3
             for attempt in range(max_retries):
                 try:
-                    response = gemini_client.models.embed_content(
-                        model=EMBEDDING_MODEL,
-                        contents=text
-                    )
-                    embeddings.append(response.embeddings[0].values)
+                    embeddings.append(embed_text(text))
                     break  # Success, exit retry loop
                 except Exception as e:
                     if attempt < max_retries - 1:
@@ -327,14 +337,7 @@ async def search_policies(query, number_of_results=3):
     Falls back to keyword search if the Gemini API call fails.
     """
     try:
-        def _embed():
-            response = gemini_client.models.embed_content(
-                model=EMBEDDING_MODEL,
-                contents=query
-            )
-            return response.embeddings[0].values
-
-        query_embedding = await asyncio.to_thread(_embed)
+        query_embedding = await asyncio.to_thread(embed_text, query)
 
         # Search FAISS index (pure numpy — negligible CPU, no I/O)
         query_vector = np.array([query_embedding]).astype("float32")
